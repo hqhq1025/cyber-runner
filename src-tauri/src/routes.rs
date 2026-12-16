@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use cyber_runner_core::{
-    geo::haversine_m, normalize, parse_points, Datum, LatLng, LoopMode, Track, BUILTIN_ROUTES,
+    geo::haversine_m, normalize, parse_points, Datum, LatLng, LoopMode, RouteAdjust, Track,
+    BUILTIN_ROUTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +174,21 @@ impl RouteStore {
         let datum = parsed.datum.unwrap_or(datum);
         let pts = normalize(&parsed.points, datum).map_err(|e| e.to_string())?;
         Ok(view("preview", "预览", false, datum, &pts))
+    }
+
+    pub fn preview_adjusted(&self, id: &str, adjust: RouteAdjust) -> Result<RouteView, String> {
+        let (name, pts, builtin, datum) =
+            if let Some(b) = BUILTIN_ROUTES.iter().find(|b| b.id == id) {
+                let p = parse_points(b.content).map_err(|e| e.to_string())?;
+                let pts = normalize(&p.points, b.datum).map_err(|e| e.to_string())?;
+                (b.name.to_string(), pts, true, b.datum)
+            } else if let Some(r) = self.user_routes().into_iter().find(|r| r.id == id) {
+                (r.name, r.points, false, r.source_datum)
+            } else {
+                return Err("选中的路线不存在".into());
+            };
+        let adjusted = adjust.apply(&pts);
+        Ok(view(id, &name, builtin, datum, &adjusted))
     }
 
     pub fn create(&self, name: &str, text: &str, datum: Datum) -> Result<RouteView, String> {

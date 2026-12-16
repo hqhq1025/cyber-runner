@@ -3,6 +3,7 @@
 
   let {
     points,
+    reference = null,
     closed,
     position = null,
     lapProgress = 0,
@@ -11,6 +12,8 @@
   }: {
     /** [lat, lng] pairs, WGS-84 */
     points: [number, number][];
+    /** Optional unadjusted original route drawn as a dashed reference */
+    reference?: [number, number][] | null;
     closed: boolean;
     position?: LatLng | null;
     lapProgress?: number;
@@ -27,10 +30,14 @@
   const geo = $derived.by(() => {
     if (points.length < 2) return null;
     let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
-    for (const [la, ln] of points) {
-      minLat = Math.min(minLat, la); maxLat = Math.max(maxLat, la);
-      minLng = Math.min(minLng, ln); maxLng = Math.max(maxLng, ln);
-    }
+    const scan = (arr: [number, number][]) => {
+      for (const [la, ln] of arr) {
+        minLat = Math.min(minLat, la); maxLat = Math.max(maxLat, la);
+        minLng = Math.min(minLng, ln); maxLng = Math.max(maxLng, ln);
+      }
+    };
+    scan(points);
+    if (reference && reference.length >= 2) scan(reference);
     const lat0 = (minLat + maxLat) / 2;
     const lng0 = (minLng + maxLng) / 2;
     const kx = M_PER_DEG * Math.cos((lat0 * Math.PI) / 180);
@@ -47,9 +54,16 @@
       const [x, y] = geo.toM(la, ln);
       return [w / 2 + x * scale, h / 2 - y * scale] as const;
     };
-    const pts = points.map(([la, ln]) => project(la, ln));
-    if (closed) pts.push(pts[0]);
-    const d = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
+    const toPath = (arr: [number, number][]) => {
+      const pts = arr.map(([la, ln]) => project(la, ln));
+      if (closed) pts.push(pts[0]);
+      return {
+        pts,
+        d: pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(""),
+      };
+    };
+    const { pts, d } = toPath(points);
+    const refD = reference && reference.length >= 2 ? toPath(reference).d : null;
     // Scale bar: pick a round length ≈ 18 % of the width.
     const target = (w * 0.18) / scale;
     const nice = [10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000].find((n) => n >= target) ?? 5000;
@@ -58,7 +72,7 @@
     let k = 1;
     while (k < pts.length - 1 && Math.hypot(pts[k][0] - sx, pts[k][1] - sy) < 18) k++;
     const ang = (Math.atan2(pts[k][1] - sy, pts[k][0] - sx) * 180) / Math.PI;
-    return { project, d, start: pts[0], end: pts[pts.length - 1], barPx: nice * scale, barM: nice, ang };
+    return { project, d, refD, start: pts[0], end: pts[pts.length - 1], barPx: nice * scale, barM: nice, ang };
   });
 
   const dot = $derived(view && position ? view.project(position.lat, position.lng) : null);
@@ -76,6 +90,9 @@
       </defs>
       <rect width={w} height={h} fill="url(#grid)" />
 
+      {#if view.refD}
+        <path class="ref-route" d={view.refD} />
+      {/if}
       <path class="route-casing" d={view.d} />
       <path class="route" d={view.d} />
       {#if running || lapProgress > 0}
@@ -127,6 +144,15 @@
   }
   svg {
     display: block;
+  }
+  .ref-route {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 2;
+    stroke-dasharray: 5 4;
+    opacity: 0.65;
+    stroke-linejoin: round;
+    stroke-linecap: round;
   }
   .route-casing {
     fill: none;

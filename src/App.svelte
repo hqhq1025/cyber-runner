@@ -4,14 +4,18 @@
   import Header from "./components/Header.svelte";
   import RunPanel from "./components/RunPanel.svelte";
   import PlanPanel from "./components/PlanPanel.svelte";
+  import PinMapPanel from "./components/PinMapPanel.svelte";
+  import PinControlPanel from "./components/PinControlPanel.svelte";
   import LogBar from "./components/LogBar.svelte";
   import Toasts from "./components/Toasts.svelte";
   import ImportDialog from "./components/ImportDialog.svelte";
   import RoutesDialog from "./components/RoutesDialog.svelte";
+  import RouteAdjustDialog from "./components/RouteAdjustDialog.svelte";
   import SettingsDialog from "./components/SettingsDialog.svelte";
 
   let importDlg: ImportDialog | undefined = $state();
   let routesDlg: RoutesDialog | undefined = $state();
+  let adjustDlg: RouteAdjustDialog | undefined = $state();
   let settingsDlg: SettingsDialog | undefined = $state();
   let fatal = $state<string | null>(null);
 
@@ -37,18 +41,30 @@
       </div>
     {/if}
     <main class="grid">
-      <RunPanel />
-      <aside class="side">
-        <PlanPanel onimport={() => importDlg?.open()} onmanage={() => routesDlg?.open()} />
-      </aside>
+      {#if app.mode === "pin"}
+        <PinMapPanel />
+        <aside class="side">
+          <PinControlPanel />
+        </aside>
+      {:else}
+        <RunPanel />
+        <aside class="side">
+          <PlanPanel
+            onimport={() => importDlg?.open()}
+            onmanage={() => routesDlg?.open()}
+            onadjust={() => adjustDlg?.open()}
+          />
+        </aside>
+      {/if}
     </main>
     <LogBar />
   </div>
   <Toasts />
   <ImportDialog bind:this={importDlg} />
   <RoutesDialog bind:this={routesDlg} />
+  <RouteAdjustDialog bind:this={adjustDlg} />
   <SettingsDialog bind:this={settingsDlg} />
-  {#if app.dropHover && !app.active}
+  {#if app.dropHover && !app.active && app.mode === "run"}
     <div class="dropzone" aria-hidden="true"><div>松开导入路线</div></div>
   {/if}
 {/if}

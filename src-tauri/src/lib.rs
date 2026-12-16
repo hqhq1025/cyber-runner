@@ -5,6 +5,7 @@
 //! and imported routes.
 
 mod commands;
+mod pins;
 mod routes;
 mod settings;
 
@@ -18,6 +19,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_notification::NotificationExt;
 
+use pins::PinStore;
 use routes::RouteStore;
 use settings::{Settings, SettingsFile};
 
@@ -26,6 +28,7 @@ const LOG_HISTORY: usize = 300;
 pub struct AppState {
     engine: Engine,
     routes: RouteStore,
+    pins: PinStore,
     settings: Mutex<Settings>,
     settings_file: SettingsFile,
     logs: Arc<Mutex<VecDeque<LogLine>>>,
@@ -127,6 +130,7 @@ pub fn run() {
     let state = AppState {
         engine: engine.clone(),
         routes: RouteStore::new(dir.join("routes")),
+        pins: PinStore::new(dir.join("pins.json")),
         settings: Mutex::new(settings),
         settings_file,
         logs: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_HISTORY))),
@@ -150,6 +154,8 @@ pub fn run() {
             commands::bootstrap,
             commands::save_settings,
             commands::start,
+            commands::start_pin,
+            commands::update_pin,
             commands::pause,
             commands::resume,
             commands::stop,
@@ -157,9 +163,14 @@ pub fn run() {
             commands::list_routes,
             commands::read_route_file,
             commands::preview_route,
+            commands::preview_adjusted_route,
             commands::create_route,
             commands::rename_route,
             commands::delete_route,
+            commands::list_pins,
+            commands::create_pin,
+            commands::rename_pin,
+            commands::delete_pin,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

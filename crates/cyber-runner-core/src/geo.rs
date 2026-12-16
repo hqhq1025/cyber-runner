@@ -55,6 +55,14 @@ impl Datum {
             Datum::Bd09 => gcj02_to_wgs84(bd09_to_gcj02(p)),
         }
     }
+
+    pub fn from_wgs84(self, p: LatLng) -> LatLng {
+        match self {
+            Datum::Wgs84 => p,
+            Datum::Gcj02 => wgs84_to_gcj02(p),
+            Datum::Bd09 => gcj02_to_bd09(wgs84_to_gcj02(p)),
+        }
+    }
 }
 
 /// GCJ-02 is only applied inside mainland China; outside it equals WGS-84.
@@ -68,6 +76,18 @@ pub fn bd09_to_gcj02(p: LatLng) -> LatLng {
     let z = (x * x + y * y).sqrt() - 0.00002 * (y * X_PI).sin();
     let theta = y.atan2(x) - 0.000_003 * (x * X_PI).cos();
     LatLng::new(z * theta.sin(), z * theta.cos())
+}
+
+pub fn gcj02_to_bd09(p: LatLng) -> LatLng {
+    let x = p.lng;
+    let y = p.lat;
+    let z = (x * x + y * y).sqrt() + 0.00002 * (y * X_PI).sin();
+    let theta = y.atan2(x) + 0.000_003 * (x * X_PI).cos();
+    LatLng::new(z * theta.sin() + 0.006, z * theta.cos() + 0.0065)
+}
+
+pub fn wgs84_to_bd09(p: LatLng) -> LatLng {
+    gcj02_to_bd09(wgs84_to_gcj02(p))
 }
 
 /// Forward WGS-84 → GCJ-02 (the official obfuscation).
@@ -199,6 +219,16 @@ mod tests {
             assert!(haversine_m(g, g0) < 0.01, "round trip error too big");
             // And within a few meters of the legacy approximation.
             assert!(haversine_m(w, legacy_bd09_to_wgs84(p)) < 5.0);
+            // Round trip through from_wgs84 must match for all datums.
+            for datum in [Datum::Wgs84, Datum::Gcj02, Datum::Bd09] {
+                let encoded = datum.from_wgs84(w);
+                let decoded = datum.to_wgs84(encoded);
+                assert!(
+                    haversine_m(w, decoded) < 0.5,
+                    "round trip failed for {datum:?}: {} m",
+                    haversine_m(w, decoded)
+                );
+            }
         }
     }
 

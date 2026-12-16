@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::geo::{haversine_m, Datum, LatLng};
+use crate::geo::{haversine_m, Datum, LatLng, LocalFrame};
 
 /// Consecutive points closer than this are merged (the bundled BUPT routes
 /// contain many exact duplicates, which used to produce zero-length steps).
@@ -309,6 +309,24 @@ fn parse_plain(text: &str) -> Result<ParsedPoints, RouteError> {
     })
 }
 
+/// Parse a single coordinate from plain text (`lng,lat` or `lat,lng`), JSON,
+/// GPX/KML/GeoJSON. Returns the raw coordinate and any datum fixed by the format.
+pub fn parse_single_point(content: &str) -> Result<(LatLng, Option<Datum>), RouteError> {
+    let cleaned = content
+        .trim()
+        .replace('，', ",")
+        .replace(['(', ')', '（', '）'], " ");
+    let parsed = parse_points(&cleaned)?;
+    let pt = parsed
+        .points
+        .into_iter()
+        .find(LatLng::is_valid)
+        .ok_or_else(|| {
+            RouteError::Invalid("坐标超出有效范围（纬度 -90..90，经度 -180..180）".into())
+        })?;
+    Ok((pt, parsed.datum))
+}
+
 /// Convert to WGS-84, drop invalid / duplicate points and validate length.
 pub fn normalize(points: &[LatLng], datum: Datum) -> Result<Vec<LatLng>, RouteError> {
     let mut out: Vec<LatLng> = Vec::with_capacity(points.len());
@@ -344,6 +362,145 @@ pub struct BuiltinRoute {
     pub content: &'static str,
 }
 
+/// Geometric adjustments applied to a route in local planar meters (translation
+/// and bounding-box inward shrinkage), useful for aligning a track with the
+/// actual lanes on a campus field.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RouteAdjust {
+    /// Shift north (+) / south (-), meters.
+    pub lat_offset_m: f64,
+    /// Shift east (+) / west (-), meters.
+    pub lng_offset_m: f64,
+    /// Shrink whole route inward toward its center, meters (>= 0).
+    pub inset_m: f64,
+    /// Shrink north (top) side southward, meters (>= 0).
+    pub top_inset_m: f64,
+    /// Shrink south (bottom) side northward, meters (>= 0).
+    pub bottom_inset_m: f64,
+    /// Shrink west (left) side eastward, meters (>= 0).
+    pub left_inset_m: f64,
+    /// Shrink east (right) side westward, meters (>= 0).
+    pub right_inset_m: f64,
+}
+
+impl RouteAdjust {
+    pub fn is_zero(&self) -> bool {
+        self.lat_offset_m == 0.0
+            && self.lng_offset_m == 0.0
+            && self.inset_m == 0.0
+            && self.top_inset_m == 0.0
+            && self.bottom_inset_m == 0.0
+            && self.left_inset_m == 0.0
+            && self.right_inset_m == 0.0
+    }
+
+    pub fn clamped(self) -> Self {
+        let off = |v: f64| {
+            if v.is_finite() {
+                v.clamp(-50.0, 50.0)
+            } else {
+                0.0
+            }
+        };
+        let ins = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, 30.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            lat_offset_m: off(self.lat_offset_m),
+            lng_offset_m: off(self.lng_offset_m),
+            inset_m: ins(self.inset_m),
+            top_inset_m: ins(self.top_inset_m),
+            bottom_inset_m: ins(self.bottom_inset_m),
+            left_inset_m: ins(self.left_inset_m),
+            right_inset_m: ins(self.right_inset_m),
+        }
+    }
+
+    /// Apply inward shrinkage and translation to WGS-84 points.
+    pub fn apply(&self, points: &[LatLng]) -> Vec<LatLng> {
+        let adj = self.clamped();
+        if adj.is_zero() || points.len() < 2 {
+            return points.to_vec();
+        }
+        let (mut min_lat, mut max_lat) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_lng, mut max_lng) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in points {
+            min_lat = min_lat.min(p.lat);
+            max_lat = max_lat.max(p.lat);
+            min_lng = min_lng.min(p.lng);
+            max_lng = max_lng.max(p.lng);
+        }
+        let center = LatLng::new((min_lat + max_lat) * 0.5, (min_lng + max_lng) * 0.5);
+        let frame = LocalFrame::new(center);
+        let mut xy: Vec<(f64, f64)> = points.iter().map(|p| frame.to_xy(*p)).collect();
+
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in &xy {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let mut half_x = (max_x - min_x) * 0.5;
+        let mut half_y = (max_y - min_y) * 0.5;
+
+        // 1. Uniform inset toward bounding-box center.
+        if adj.inset_m > 0.0 {
+            let sx = if half_x > 1.0 {
+                ((half_x - adj.inset_m) / half_x).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
+            let sy = if half_y > 1.0 {
+                ((half_y - adj.inset_m) / half_y).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
+            for (x, y) in &mut xy {
+                *x *= sx;
+                *y *= sy;
+            }
+            half_x *= sx;
+            half_y *= sy;
+        }
+
+        // 2. Per-side directional insets (clamped so opposite sides don't invert).
+        if half_x > 1.0 && (adj.right_inset_m > 0.0 || adj.left_inset_m > 0.0) {
+            let r_shift = adj.right_inset_m.min(half_x * 0.9);
+            let l_shift = adj.left_inset_m.min(half_x * 0.9);
+            for (x, _) in &mut xy {
+                if *x > 0.0 && r_shift > 0.0 {
+                    *x -= r_shift * (*x / half_x).clamp(0.0, 1.0);
+                } else if *x < 0.0 && l_shift > 0.0 {
+                    *x += l_shift * (-*x / half_x).clamp(0.0, 1.0);
+                }
+            }
+        }
+        if half_y > 1.0 && (adj.top_inset_m > 0.0 || adj.bottom_inset_m > 0.0) {
+            let t_shift = adj.top_inset_m.min(half_y * 0.9);
+            let b_shift = adj.bottom_inset_m.min(half_y * 0.9);
+            for (_, y) in &mut xy {
+                if *y > 0.0 && t_shift > 0.0 {
+                    *y -= t_shift * (*y / half_y).clamp(0.0, 1.0);
+                } else if *y < 0.0 && b_shift > 0.0 {
+                    *y += b_shift * (-*y / half_y).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        // 3. Global translation (east, north).
+        xy.into_iter()
+            .map(|(x, y)| frame.to_latlng(x + adj.lng_offset_m, y + adj.lat_offset_m))
+            .collect()
+    }
+}
+
 pub const BUILTIN_ROUTES: &[BuiltinRoute] = &[
     BuiltinRoute {
         id: "builtin:bupt-xitucheng",
@@ -352,10 +509,28 @@ pub const BUILTIN_ROUTES: &[BuiltinRoute] = &[
         content: include_str!("../routes/bupt-xitucheng.txt"),
     },
     BuiltinRoute {
+        id: "builtin:bupt-xitucheng2",
+        name: "北邮 · 西土城操场 2",
+        datum: Datum::Bd09,
+        content: include_str!("../routes/bupt-xitucheng-2.txt"),
+    },
+    BuiltinRoute {
+        id: "builtin:bupt-xitucheng_hjh",
+        name: "北邮 · 西土城操场 (HJH)",
+        datum: Datum::Bd09,
+        content: include_str!("../routes/bupt-xitucheng-hjh.txt"),
+    },
+    BuiltinRoute {
         id: "builtin:bupt-shahe",
         name: "北邮 · 沙河操场",
         datum: Datum::Bd09,
         content: include_str!("../routes/bupt-shahe.txt"),
+    },
+    BuiltinRoute {
+        id: "builtin:hnroute",
+        name: "HN 路线",
+        datum: Datum::Bd09,
+        content: include_str!("../routes/hn-route.txt"),
     },
 ];
 
@@ -468,5 +643,49 @@ mod tests {
         let open = [LatLng::new(39.0, 116.0), LatLng::new(39.01, 116.0)];
         assert_eq!(LoopMode::Auto.resolve(&open), LoopMode::OutAndBack);
         assert_eq!(LoopMode::Closed.resolve(&open), LoopMode::Closed);
+    }
+
+    #[test]
+    fn route_adjust_translates_and_shrinks() {
+        let f = LocalFrame::new(LatLng::new(39.96, 116.36));
+        let pts: Vec<_> = [(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]
+            .iter()
+            .map(|&(x, y)| f.to_latlng(x, y))
+            .collect();
+        assert_eq!(RouteAdjust::default().apply(&pts), pts);
+
+        let shifted = RouteAdjust {
+            lat_offset_m: 5.0,
+            lng_offset_m: -4.0,
+            ..Default::default()
+        }
+        .apply(&pts);
+        let d = haversine_m(pts[0], shifted[0]);
+        assert!((d - (5.0_f64.hypot(4.0))).abs() < 0.1, "d={d}");
+
+        let shrunk = RouteAdjust {
+            inset_m: 5.0,
+            right_inset_m: 3.0,
+            top_inset_m: 2.0,
+            ..Default::default()
+        }
+        .apply(&pts);
+        assert!(polyline_length_m(&shrunk) < polyline_length_m(&pts));
+    }
+
+    #[test]
+    fn single_point_parsing() {
+        let (p, d) = parse_single_point("116.3576, 39.9608").unwrap();
+        assert_eq!(d, None);
+        assert!((p.lat - 39.9608).abs() < 1e-6 && (p.lng - 116.3576).abs() < 1e-6);
+
+        let (p, _) = parse_single_point("39.9608，116.3576").unwrap();
+        assert!((p.lat - 39.9608).abs() < 1e-6 && (p.lng - 116.3576).abs() < 1e-6);
+
+        let (p, _) = parse_single_point(r#"{"lng": 116.3576, "lat": 39.9608}"#).unwrap();
+        assert!((p.lat - 39.9608).abs() < 1e-6 && (p.lng - 116.3576).abs() < 1e-6);
+
+        assert!(parse_single_point("999, 999").is_err());
+        assert!(parse_single_point("").is_err());
     }
 }

@@ -6,9 +6,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cyber_runner_core::{
-    format, normalize, parse_points, Datum, LatLng, LoopMode, Variation, BUILTIN_ROUTES,
+    format, normalize, parse_points, parse_single_point, Datum, LatLng, LoopMode, RouteAdjust,
+    Variation, BUILTIN_ROUTES,
 };
-use cyber_runner_engine::{Engine, EngineConfig, FinishAction, Level, Phase, RunPlan, StopAfter};
+use cyber_runner_engine::{
+    Engine, EngineConfig, FinishAction, Level, Phase, PinPlan, RunPlan, StopAfter,
+};
 
 /// Fastest pace allowed, in seconds per km (matches the engine's speed cap).
 const FASTEST_PACE_S: f64 = 185.0;
@@ -19,20 +22,39 @@ const HELP: &str = "\
 Cyber Runner 命令行 — 让 iPhone 沿着路线跑起来
 
 用法:
-  cyber-runner run [选项]     开始跑步（Ctrl+C 结束并恢复真实定位）
-  cyber-runner devices        列出连接的手机
-  cyber-runner routes         列出可用路线（内置 + 在 app 里导入的）
-  cyber-runner restore        恢复手机的真实定位
+  cyber-runner run [选项]            开始跑步（Ctrl+C 结束并恢复真实定位）
+  cyber-runner pin <坐标|名称> [选项] 定点定位到固定坐标（Ctrl+C 恢复真实定位）
+  cyber-runner pins                  列出在 app 里收藏的常用点位
+  cyber-runner devices               列出连接的手机
+  cyber-runner routes                列出可用路线（内置 + 在 app 里导入的）
+  cyber-runner restore               恢复手机的真实定位
+
+pin 选项:
+  <经度,纬度|点位名>    直接传坐标（如 116.3576,39.9608），或 app 中收藏的点位名
+  --name <点位名>       使用 app 里收藏的点位名
+  --coord <经度,纬度>   指定坐标（也可配合 --lat / --lng）
+  --lat <纬度>          指定纬度（需与 --lng 同用）
+  --lng <经度>          指定经度（需与 --lat 同用）
+  --datum <坐标系>      坐标坐标系：gcj02（默认，高德/腾讯）| bd09（百度）| wgs84（GPS）
+  --udid <UDID>         有多台手机时指定一台
 
 run 选项:
-  --route <名字|文件>   路线：xitucheng（默认）、shahe、导入路线的名字，或 GPX/KML/txt 文件
+  --route <名字|文件>   路线：xitucheng（默认）、xitucheng2、xitucheng_hjh、shahe、hnroute，
+                        导入路线的名字，或 GPX/KML/txt 文件
   --datum <坐标系>      文件坐标系：bd09 | gcj02 | wgs84（默认自动识别，txt 按 bd09）
   --pace <配速>         5 | 4 | 3（5'10\" / 4'10\" / 3'15\"），或 5:30 这样的分:秒；默认 5
   --km <公里>           目标距离，默认 5
   --margin <公里>       多跑的余量，防 App 少记，默认 1（即默认实跑 6 km）
   --minutes <分钟>      改为按时间跑（与 --km 二选一）
   --forever             不设目标，一直跑到 Ctrl+C
-  --realism <程度>      off | low | normal（默认）| high：每次轨迹和配速起伏都不同
+  --realism <程度>      off | low | normal（默认）| high：轨迹、配速起伏与偶发 GPS 飘点
+  --lat-offset <米>     整体南北平移（正北负南，-50..50）
+  --lng-offset <米>     整体东西平移（正东负西，-50..50）
+  --inset <米>          整体向中心内缩（0..30）
+  --top-inset <米>      北侧向南内缩（0..30）
+  --bottom-inset <米>   南侧向北内缩（0..30）
+  --left-inset <米>     西侧向东内缩（0..30）
+  --right-inset <米>    东侧向西内缩（0..30）
   --restore-at-end      到达目标后立即恢复定位（默认停在终点，等你回车）
   --udid <UDID>         有多台手机时指定一台
 
@@ -40,6 +62,9 @@ run 选项:
   cyber-runner run                           默认：西土城，5 分配，实跑 6 km
   cyber-runner run --pace 4 --km 3           4 分配，实跑 4 km
   cyber-runner run --route shahe --minutes 30
+  cyber-runner pin 116.3576,39.9608          定点到高德/腾讯坐标（GCJ-02）
+  cyber-runner pin 116.3641,39.9670 --datum bd09
+  cyber-runner pin \"图书馆\"                  定点到在 app 里收藏的点位
 ";
 
 struct Args(Vec<String>);
@@ -63,6 +88,42 @@ impl Args {
             })
             .transpose()
     }
+    fn signed_num(&self, name: &str) -> Result<Option<f64>, String> {
+        self.flag(name)
+            .map(|v| match v.parse::<f64>() {
+                Ok(n) if n.is_finite() => Ok(n),
+                _ => Err(format!("{name} 需要一个数字，收到 {v}")),
+            })
+            .transpose()
+    }
+    fn positional_after_subcmd(&self) -> Option<&str> {
+        let mut i = 1;
+        while i < self.0.len() {
+            let a = &self.0[i];
+            if a.starts_with("--") {
+                i += 2;
+                continue;
+            }
+            return Some(a.as_str());
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPin {
+    name: String,
+    source_datum: Datum,
+    source_position: LatLng,
+    position: LatLng,
+}
+
+fn saved_pins() -> Vec<StoredPin> {
+    std::fs::read(data_dir().join("pins.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<StoredPin>>(&b).ok())
+        .unwrap_or_default()
 }
 
 fn data_dir() -> std::path::PathBuf {
@@ -183,8 +244,13 @@ async fn main() -> ExitCode {
             routes();
             Ok(())
         }
+        "pins" => {
+            pins();
+            Ok(())
+        }
         "restore" => restore(&args).await,
         "run" => run(&args).await,
+        "pin" => pin(&args).await,
         "" => {
             print!("{HELP}");
             return ExitCode::from(2);
@@ -238,6 +304,144 @@ fn routes() {
         println!("导入的（用 --route \"名字\"）:");
         for (name, pts) in imported {
             println!("  {name}  （{} 个点）", pts.len());
+        }
+    }
+}
+
+fn pins() {
+    let list = saved_pins();
+    if list.is_empty() {
+        println!("还没有收藏的点位：在桌面 app 的「定点定位」中保存，或直接传坐标：cyber-runner pin 116.3576,39.9608");
+        return;
+    }
+    println!("收藏的点位（用 cyber-runner pin \"名字\"）:");
+    for p in list {
+        let datum = match p.source_datum {
+            Datum::Gcj02 => "GCJ-02",
+            Datum::Bd09 => "BD-09",
+            Datum::Wgs84 => "WGS-84",
+        };
+        println!(
+            "  {}  [{datum}] {:.6}, {:.6}",
+            p.name, p.source_position.lng, p.source_position.lat
+        );
+    }
+}
+
+fn parse_datum_flag(flag: Option<&str>, default: Datum) -> Result<Datum, String> {
+    match flag {
+        Some("wgs84") => Ok(Datum::Wgs84),
+        Some("gcj02") => Ok(Datum::Gcj02),
+        Some("bd09") => Ok(Datum::Bd09),
+        Some(other) => Err(format!("未知坐标系 {other}（可选 gcj02 / bd09 / wgs84）")),
+        None => Ok(default),
+    }
+}
+
+fn resolve_pin(args: &Args, saved: &[StoredPin]) -> Result<(Option<String>, LatLng), String> {
+    if let Some(name) = args.flag("--name") {
+        let item = saved
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("找不到收藏的点位「{name}」，运行 cyber-runner pins 查看"))?;
+        return Ok((Some(item.name.clone()), item.position));
+    }
+    if args.flag("--lat").is_some() || args.flag("--lng").is_some() {
+        let lat = args
+            .signed_num("--lat")?
+            .ok_or("使用 --lng 时需要同时提供 --lat")?;
+        let lng = args
+            .signed_num("--lng")?
+            .ok_or("使用 --lat 时需要同时提供 --lng")?;
+        let raw = LatLng::new(lat, lng);
+        if !raw.is_valid() {
+            return Err("坐标超出有效范围（纬度 -90..90，经度 -180..180）".into());
+        }
+        let datum = parse_datum_flag(args.flag("--datum"), Datum::Gcj02)?;
+        return Ok((None, datum.to_wgs84(raw)));
+    }
+    let raw_arg = args
+        .flag("--coord")
+        .or_else(|| args.positional_after_subcmd())
+        .ok_or("请提供坐标或收藏的点位名，例如：cyber-runner pin 116.3576,39.9608")?;
+    if args.flag("--coord").is_none() {
+        if let Some(item) = saved.iter().find(|p| p.name == raw_arg) {
+            return Ok((Some(item.name.clone()), item.position));
+        }
+    }
+    let (pt, detected) = parse_single_point(raw_arg)
+        .map_err(|e| format!("无法解析「{raw_arg}」（既不是收藏的点位名，也不是有效坐标：{e}）"))?;
+    let datum = parse_datum_flag(args.flag("--datum"), detected.unwrap_or(Datum::Gcj02))?;
+    Ok((None, datum.to_wgs84(pt)))
+}
+
+async fn pin(args: &Args) -> Result<(), String> {
+    let saved = saved_pins();
+    let (name, position) = resolve_pin(args, &saved)?;
+    let label = name.clone().unwrap_or_else(|| "自定义坐标".into());
+    let plan = PinPlan {
+        udid: args.flag("--udid").map(String::from),
+        name,
+        position,
+    };
+    eprintln!(
+        "▶ 定点定位：{label} · WGS-84 ({:.6}, {:.6})\n  Ctrl+C 随时结束并恢复真实定位",
+        position.lat, position.lng
+    );
+
+    let engine = engine(true);
+    let mut state = engine.subscribe();
+    engine.start_pin(plan).map_err(|e| e.to_string())?;
+    let mut ticker = tokio::time::interval(Duration::from_secs(if Status::tty() { 1 } else { 30 }));
+    let mut started = false;
+    let mut last_step: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                Status::clear();
+                eprintln!("■ 正在结束并恢复真实定位…");
+                engine.stop().await.map_err(|e| e.to_string())?;
+                eprintln!("✓ 已恢复真实定位");
+                return Ok(());
+            }
+            changed = state.changed() => {
+                if changed.is_err() { return Ok(()); }
+                let s = state.borrow_and_update().clone();
+                if s.phase != Phase::Idle { started = true; }
+                if s.step != last_step {
+                    if let Some(step) = &s.step {
+                        Status::clear();
+                        eprintln!("· {step}");
+                    }
+                    last_step = s.step.clone();
+                }
+                if started && s.phase == Phase::Idle {
+                    Status::clear();
+                    return match s.error {
+                        Some(e) => Err(format!("{}\n  {}", e.message, e.hint)),
+                        None => Ok(()),
+                    };
+                }
+            }
+            _ = ticker.tick() => {
+                let s = engine.snapshot();
+                if !matches!(s.phase, Phase::Running | Phase::Reconnecting) {
+                    continue;
+                }
+                let p = s.position.unwrap_or(position);
+                let tail = if s.phase == Phase::Reconnecting {
+                    " · 重连中…"
+                } else {
+                    ""
+                };
+                Status::show(&format!(
+                    "已定位 {} · {label} ({:.6}, {:.6}){tail}",
+                    format::duration_text(s.moving_s),
+                    p.lat,
+                    p.lng,
+                ));
+            }
         }
     }
 }
@@ -332,7 +536,18 @@ fn local_offset_s() -> i64 {
 }
 
 async fn run(args: &Args) -> Result<(), String> {
-    let (name, points) = load_route(args)?;
+    let (name, raw_points) = load_route(args)?;
+    let adjust = RouteAdjust {
+        lat_offset_m: args.signed_num("--lat-offset")?.unwrap_or(0.0),
+        lng_offset_m: args.signed_num("--lng-offset")?.unwrap_or(0.0),
+        inset_m: args.num("--inset")?.unwrap_or(0.0),
+        top_inset_m: args.num("--top-inset")?.unwrap_or(0.0),
+        bottom_inset_m: args.num("--bottom-inset")?.unwrap_or(0.0),
+        left_inset_m: args.num("--left-inset")?.unwrap_or(0.0),
+        right_inset_m: args.num("--right-inset")?.unwrap_or(0.0),
+    }
+    .clamped();
+    let points = adjust.apply(&raw_points);
     let pace_s = match (args.flag("--pace"), args.num("--speed")?) {
         (Some(p), _) => parse_pace(p)?,
         (None, Some(mps)) if mps > 0.0 => (1000.0 / mps).max(FASTEST_PACE_S),
@@ -530,5 +745,44 @@ mod tests {
         assert!(parse_pace("3:05").is_ok());
         assert!(parse_pace("abc").is_err());
         assert!(parse_pace("5:75").is_err());
+    }
+
+    #[test]
+    fn resolve_pin_coord_and_saved() {
+        use super::{resolve_pin, Args, StoredPin};
+        use cyber_runner_core::{Datum, LatLng};
+
+        let saved = vec![StoredPin {
+            name: "图书馆".into(),
+            source_datum: Datum::Gcj02,
+            source_position: LatLng::new(39.9612, 116.3585),
+            position: Datum::Gcj02.to_wgs84(LatLng::new(39.9612, 116.3585)),
+        }];
+        let args = Args(vec!["pin".into(), "图书馆".into()]);
+        let (name, pos) = resolve_pin(&args, &saved).unwrap();
+        assert_eq!(name.as_deref(), Some("图书馆"));
+        assert_eq!(pos, saved[0].position);
+
+        let args = Args(vec![
+            "pin".into(),
+            "116.3576,39.9608".into(),
+            "--datum".into(),
+            "wgs84".into(),
+        ]);
+        let (name, pos) = resolve_pin(&args, &saved).unwrap();
+        assert_eq!(name, None);
+        assert!((pos.lat - 39.9608).abs() < 1e-6 && (pos.lng - 116.3576).abs() < 1e-6);
+
+        let args = Args(vec![
+            "pin".into(),
+            "--lat".into(),
+            "39.9608".into(),
+            "--lng".into(),
+            "116.3576".into(),
+            "--datum".into(),
+            "wgs84".into(),
+        ]);
+        let (_, pos) = resolve_pin(&args, &saved).unwrap();
+        assert!((pos.lat - 39.9608).abs() < 1e-6);
     }
 }

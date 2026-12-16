@@ -13,6 +13,6 @@ pub mod runner;
 pub use device::{list_devices, DeviceInfo};
 pub use error::{EngineError, ErrorInfo};
 pub use runner::{
-    DeviceList, Engine, EngineConfig, FinishAction, Level, LogLine, Phase, RunPlan, Snapshot,
-    StopAfter,
+    DeviceList, Engine, EngineConfig, FinishAction, Level, LogLine, Mode, Phase, PinPlan, RunPlan,
+    Snapshot, StopAfter,
 };

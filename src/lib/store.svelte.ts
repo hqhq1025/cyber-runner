@@ -3,8 +3,12 @@
 
 import {
   api,
+  type AppMode,
+  type Datum,
   type DeviceList,
+  type LatLng,
   type LogLine,
+  type PinItem,
   type RouteView,
   type Settings,
   type Snapshot,
@@ -20,6 +24,7 @@ class AppStore {
   version = $state("");
   settings = $state<Settings>(null as unknown as Settings);
   routes = $state<RouteView[]>([]);
+  pins = $state<PinItem[]>([]);
   snapshot = $state<Snapshot>(null as unknown as Snapshot);
   devices = $state<DeviceList>({ scanned: false, devices: [], error: null });
   logs = $state<LogLine[]>([]);
@@ -39,6 +44,10 @@ class AppStore {
   get active() {
     return this.phase !== "idle";
   }
+  get mode(): AppMode {
+    if (this.active && this.snapshot?.mode) return this.snapshot.mode;
+    return this.settings?.mode ?? "run";
+  }
   get selectedRoute(): RouteView | undefined {
     return this.routes.find((r) => r.id === this.settings?.routeId) ?? this.routes[0];
   }
@@ -52,6 +61,7 @@ class AppStore {
     this.version = b.version;
     this.settings = b.settings;
     this.routes = b.routes;
+    this.pins = b.pins;
     this.snapshot = b.snapshot;
     this.devices = b.devices;
     this.logs = b.logs;
@@ -76,7 +86,7 @@ class AppStore {
     });
     await api.onFileDrop(
       (paths) => {
-        if (paths[0]) this.pendingImportPath = paths[0];
+        if (this.mode === "run" && paths[0]) this.pendingImportPath = paths[0];
       },
       (over) => (this.dropHover = over),
     );
@@ -118,6 +128,58 @@ class AppStore {
       await this.flush();
       await api.start();
     });
+  }
+  startPin(position?: LatLng, name?: string | null) {
+    return this.#run(async () => {
+      const pos = position ?? this.settings.pinPosition;
+      const label = name !== undefined ? name : this.settings.pinName;
+      this.settings.pinPosition = { ...pos };
+      this.settings.pinName = label;
+      await this.flush();
+      await api.startPin($state.snapshot(pos), label);
+    });
+  }
+  async setPinTarget(position: LatLng, name: string | null, pinId: string | null = null) {
+    this.settings.pinPosition = { ...position };
+    this.settings.pinName = name;
+    this.settings.pinId = pinId;
+    if (this.active && this.snapshot.mode === "pin") {
+      try {
+        await api.updatePin($state.snapshot(position), name);
+      } catch (e) {
+        this.toast("error", (e as Error).message ?? String(e));
+      }
+    } else {
+      this.update({ pinPosition: { ...position }, pinName: name, pinId });
+    }
+  }
+  async reloadPins() {
+    this.pins = await api.listPins();
+  }
+  async createPin(name: string, sourcePosition: LatLng, datum: Datum) {
+    const item = await api.createPin(name, sourcePosition, datum);
+    this.pins = [...this.pins, item];
+    this.settings.pinId = item.id;
+    this.settings.pinName = item.name;
+    this.settings.pinPosition = { ...item.position };
+    this.update({ pinId: item.id, pinName: item.name, pinPosition: { ...item.position } });
+    this.toast("success", `已收藏「${item.name}」`);
+    return item;
+  }
+  async renamePin(id: string, name: string) {
+    await api.renamePin(id, name);
+    await this.reloadPins();
+    if (this.settings.pinId === id) {
+      this.settings.pinName = name.trim();
+      this.update({ pinName: name.trim() });
+    }
+  }
+  async deletePin(id: string) {
+    await api.deletePin(id);
+    this.pins = this.pins.filter((p) => p.id !== id);
+    if (this.settings.pinId === id) {
+      this.update({ pinId: null, pinName: null });
+    }
   }
   pause() {
     return api.pause();

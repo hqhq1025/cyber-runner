@@ -1,6 +1,8 @@
 <script lang="ts">
   import { app } from "../lib/store.svelte";
   import { deviceName } from "../lib/format";
+  import type { AppMode } from "../lib/api";
+  import Segmented from "./Segmented.svelte";
 
   let { onsettings }: { onsettings: () => void } = $props();
 
@@ -28,6 +30,19 @@
       <circle cx="27.5" cy="12.5" r="2.6" fill="#c8ff3d" />
     </svg>
     <div class="title">Cyber Runner</div>
+  </div>
+
+  <div class="mode-switch" title={app.active ? "模拟进行中，请先停止再切换模式" : undefined}>
+    <Segmented
+      label="模拟模式"
+      value={app.mode}
+      disabled={app.active}
+      options={[
+        { value: "run" as AppMode, label: "路线跑步" },
+        { value: "pin" as AppMode, label: "定点定位" },
+      ]}
+      onchange={(v) => app.update({ mode: v })}
+    />
   </div>
 
   <div class="right">
@@ -65,6 +80,9 @@
     font-weight: 700;
     font-size: 15px;
     letter-spacing: -0.01em;
+  }
+  .mode-switch {
+    min-width: 196px;
   }
   .right {
     display: flex;

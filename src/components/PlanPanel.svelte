@@ -4,9 +4,13 @@
   import { app } from "../lib/store.svelte";
   import { paceText } from "../lib/format";
   import Segmented from "./Segmented.svelte";
-  import type { FinishAction, GoalKind, LoopMode, Realism } from "../lib/api";
+  import { isRouteAdjusted, type FinishAction, type GoalKind, type LoopMode, type Realism } from "../lib/api";
 
-  let { onimport, onmanage }: { onimport: () => void; onmanage: () => void } = $props();
+  let {
+    onimport,
+    onmanage,
+    onadjust,
+  }: { onimport: () => void; onmanage: () => void; onadjust: () => void } = $props();
 
   // Pace in seconds per km. The engine caps speed at 3'05"/km, so even with
   // realism wobble the pace never gets under 3'00" (campus apps void that).
@@ -194,7 +198,7 @@
         />
       </div>
       <div class="mrow">
-        <span class="mlabel" title="每次轨迹都不同，配速有自然起伏">拟真程度</span>
+        <span class="mlabel" title="每次轨迹都不同，含配速自然起伏与偶发 GPS 飘点">拟真程度</span>
         <Segmented
           size="sm"
           label="拟真程度"
@@ -222,6 +226,12 @@
           ]}
           onchange={(v) => app.update({ loopMode: v })}
         />
+      </div>
+      <div class="mrow">
+        <span class="mlabel" title="整体平移或单边内缩路线，贴合实际跑道">路线微调</span>
+        <button class="btn sm" onclick={onadjust} disabled={app.active || !app.selectedRoute}>
+          {isRouteAdjusted(st.routeAdjust) ? "已调整 · 编辑" : "调整位置"}
+        </button>
       </div>
       <div class="mrow">
         <span class="mlabel">我的路线</span>

@@ -46,6 +46,10 @@ pub struct Variation {
     pub fine_jitter_m: f64,
     /// Random start offset along the track, 0..meters.
     pub start_jitter_m: f64,
+    /// Probability (0..1) of an occasional smooth GPS spike per ~35 m window.
+    pub spike_prob: f64,
+    /// Peak extra sideways offset of an occasional GPS spike, ± meters.
+    pub spike_m: f64,
 }
 
 impl Default for Variation {
@@ -58,6 +62,8 @@ impl Default for Variation {
             lateral_jitter_m: 2.0,
             fine_jitter_m: 0.6,
             start_jitter_m: 8.0,
+            spike_prob: 0.08,
+            spike_m: 3.5,
         }
     }
 }
@@ -71,6 +77,8 @@ impl Variation {
         lateral_jitter_m: 0.0,
         fine_jitter_m: 0.0,
         start_jitter_m: 0.0,
+        spike_prob: 0.0,
+        spike_m: 0.0,
     };
 
     /// "低" realism preset.
@@ -82,6 +90,8 @@ impl Variation {
         lateral_jitter_m: 1.0,
         fine_jitter_m: 0.4,
         start_jitter_m: 5.0,
+        spike_prob: 0.04,
+        spike_m: 2.0,
     };
 
     /// "高" realism preset.
@@ -93,6 +103,8 @@ impl Variation {
         lateral_jitter_m: 3.5,
         fine_jitter_m: 1.0,
         start_jitter_m: 15.0,
+        spike_prob: 0.14,
+        spike_m: 5.5,
     };
 
     fn clamped(self) -> Self {
@@ -105,6 +117,8 @@ impl Variation {
             lateral_jitter_m: c(self.lateral_jitter_m, 10.0),
             fine_jitter_m: c(self.fine_jitter_m, 3.0),
             start_jitter_m: c(self.start_jitter_m, 30.0),
+            spike_prob: c(self.spike_prob, 0.5),
+            spike_m: c(self.spike_m, 12.0),
         }
     }
 }
@@ -156,6 +170,8 @@ pub struct Motion {
 const LATERAL_NOISE_SPACING_M: f64 = 45.0;
 const FINE_NOISE_SPACING_M: f64 = 11.0;
 const SPEED_NOISE_SPACING_M: f64 = 160.0;
+/// Window length for occasional smooth GPS spikes.
+const SPIKE_CELL_M: f64 = 35.0;
 /// Half-length of the chord used to orient lateral offsets.
 const NORMAL_CHORD_M: f64 = 4.0;
 /// Half-width of the finite difference used to measure path stretch.
@@ -214,12 +230,34 @@ impl Motion {
         clamp_speed(self.base_speed * run * lap * wobble)
     }
 
+    /// Occasional smooth GPS spike offset at `s`, meters.
+    /// Uses a C1-continuous sin² bell over each `SPIKE_CELL_M` window so there
+    /// is never a jump and arc-length stretch stays accurate.
+    fn spike_offset_at(&self, s: f64) -> f64 {
+        let v = &self.variation;
+        if v.spike_prob <= 0.0 || v.spike_m <= 0.0 || s < SPIKE_CELL_M {
+            return 0.0;
+        }
+        let x = s / SPIKE_CELL_M;
+        let cell = x.floor();
+        let u = x - cell;
+        let idx = cell as i64 as u64;
+        let roll = (unit(self.seed ^ 0x591E, idx) + 1.0) * 0.5;
+        if roll >= v.spike_prob {
+            return 0.0;
+        }
+        let amp = unit(self.seed ^ 0x591F, idx) * v.spike_m;
+        let env = (std::f64::consts::PI * u).sin().powi(2);
+        amp * env
+    }
+
     /// Sideways offset from the line at `s`, meters.
     fn offset_at(&self, s: f64) -> f64 {
         let v = &self.variation;
         v.lane_m * unit(self.seed ^ 0x1A4E, 0)
             + v.lateral_jitter_m * value_noise(self.seed ^ 0x1A7E, s / LATERAL_NOISE_SPACING_M)
             + v.fine_jitter_m * value_noise(self.seed ^ 0xF1E, s / FINE_NOISE_SPACING_M)
+            + self.spike_offset_at(s)
     }
 
     /// Emitted position at line position `s`, local meters.
@@ -266,7 +304,10 @@ impl Motion {
 
     fn offset_is_zero(&self) -> bool {
         let v = &self.variation;
-        v.lane_m == 0.0 && v.lateral_jitter_m == 0.0 && v.fine_jitter_m == 0.0
+        v.lane_m == 0.0
+            && v.lateral_jitter_m == 0.0
+            && v.fine_jitter_m == 0.0
+            && (v.spike_prob == 0.0 || v.spike_m == 0.0)
     }
 
     /// Advance by `dt` seconds of wall time and return the new fix.
@@ -424,6 +465,8 @@ mod tests {
         lateral_jitter_m: 3.5,
         fine_jitter_m: 1.0,
         start_jitter_m: 10.0,
+        spike_prob: 0.12,
+        spike_m: 4.0,
     };
 
     #[test]
@@ -506,6 +549,31 @@ mod tests {
             let v = value_noise(3, k as f64 * 0.137);
             assert!((-1.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn spikes_are_occasional_bounded_and_continuous() {
+        let v = Variation {
+            spike_prob: 0.2,
+            spike_m: 4.0,
+            ..Variation::NONE
+        };
+        let m = Motion::new(track(), 3.2, v, 123);
+        let mut nonzero = 0;
+        let mut max_abs = 0.0f64;
+        let mut prev = m.spike_offset_at(0.0);
+        for k in 1..4000 {
+            let s = k as f64 * 0.5;
+            let o = m.spike_offset_at(s);
+            if o.abs() > 0.01 {
+                nonzero += 1;
+            }
+            max_abs = max_abs.max(o.abs());
+            assert!((o - prev).abs() < 0.3, "jump at s={s}: {prev} -> {o}");
+            prev = o;
+        }
+        assert!(nonzero > 50, "expected some spikes, got {nonzero}");
+        assert!(max_abs <= 4.0 + 1e-9 && max_abs > 0.5, "max_abs={max_abs}");
     }
 }
 
